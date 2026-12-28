@@ -14,6 +14,7 @@ COMMAND LINE
       -for 30m        stop after this long (default: until Ctrl+C)
   java -jar rtsp-replayer.jar serve recordings
       -port 8554      RTSP port
+      -path /a/b      address path to serve on (default: /all)
       -lan            let other computers connect (default: this PC only)
 
   Run "java -jar rtsp-replayer.jar" with no options to open the window.
@@ -29,6 +30,11 @@ IN THE PLATE READER, use one of these as the camera address, over TCP:
   rtsp://127.0.0.1:8554/all           every file, in name order, on a loop
   rtsp://127.0.0.1:8554/<file name>   one file on a loop (no extension;
                                       spaces become _)
+
+IMITATING A CAMERA'S ADDRESS
+  java -jar rtsp-replayer.jar serve recordings -port 554 -path /axis-media/media.amp
+  then use: rtsp://127.0.0.1/axis-media/media.amp
+  Anything after a ? in the address is accepted and ignored.
 
 BUILD THE .JAR YOURSELF
   javac --release 17 -d classes RtspReplayer.java

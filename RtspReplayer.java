@@ -1117,8 +1117,10 @@ public class RtspReplayer {
         final boolean lan;
         final int port;
         final Stop stop;
+        final String alias; // the custom address path, which plays everything; "all" if not set
 
-        Server(Path path, boolean lan, int port, Stop stop) {
+        Server(Path path, boolean lan, int port, String alias, Stop stop) {
+            this.alias = Session.streamName("/" + alias.strip());
             this.path = path;
             this.lan = lan;
             this.port = port;
@@ -1163,7 +1165,7 @@ public class RtspReplayer {
                         if (n.isUp()) for (InetAddress a : Collections.list(n.getInetAddresses()))
                             if (a instanceof Inet4Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()) hosts.add(a.getHostAddress());
                 log("Replaying on a loop. Use one of these as the camera address:");
-                for (String h : hosts) log("  rtsp://%s:%d/all   every file, in name order", h, port);
+                for (String h : hosts) log("  rtsp://%s:%d/%s   every file, in name order", h, port, alias);
                 for (Clip c : list)
                     log("  rtsp://%s:%d/%s   %s %dx%d, %s", hosts.get(hosts.size() - 1), port, c.name, c.params.c, c.w, c.h, span(c.dur));
                 while (!stop.stopped()) {
@@ -1237,7 +1239,7 @@ public class RtspReplayer {
 
         /** Turns rtsp://host:port/name/trackID=0 into "name". */
         static String streamName(String u) {
-            u = u.replaceFirst("^[a-zA-Z]+://[^/]*", "").replaceFirst("\\?.*$", "").replaceFirst("/?trackID=0/?$", "");
+            u = u.replaceFirst("^/*[a-zA-Z]+://[^/]*", "").replaceFirst("\\?.*$", "").replaceFirst("/?trackID=0/?$", "");
             u = unpercent(u.replaceAll("^/+|/+$", ""));
             return u.isEmpty() ? "all" : u;
         }
@@ -1258,9 +1260,10 @@ public class RtspReplayer {
             }
             if (player != null) return reply("455 Method Not Valid in This State", "", "");
             String n = streamName(url);
+            if (n.equalsIgnoreCase(server.alias)) n = server.alias;
             if (!n.equals(name)) {
                 try {
-                    List<Clip> found = server.clips(n, false);
+                    List<Clip> found = server.clips(n.equals(server.alias) ? "all" : n, false);
                     Codec c = found.get(0).params.c;
                     clips = found.stream().filter(x -> x.params.c == c).collect(Collectors.toList());
                     name = n;
@@ -1427,6 +1430,7 @@ public class RtspReplayer {
             var maxFile = new javax.swing.JTextField(5);
             var keep = new javax.swing.JTextField(5);
             var folder = new javax.swing.JTextField(recordings.toString(), 40);
+            var address = new javax.swing.JTextField("/all", 40);
             var lan = new javax.swing.JCheckBox("Let other computers connect");
             var rec = new javax.swing.JButton("Record");
             var play = new javax.swing.JButton("Replay");
@@ -1438,7 +1442,8 @@ public class RtspReplayer {
             play.addActionListener(e -> {
                 String p = folder.getText().strip();
                 boolean open = lan.isSelected();
-                toggle(play, "Replay", s -> new Server(Path.of(p), open, 8554, s).serve());
+                String at = address.getText();
+                toggle(play, "Replay", s -> new Server(Path.of(p), open, 8554, at, s).serve());
             });
             browse.addActionListener(e -> {
                 var fc = new javax.swing.JFileChooser(folder.getText());
@@ -1452,7 +1457,8 @@ public class RtspReplayer {
             Object[][] rows = {{"Camera address", url, null, rec}, {"Minutes (blank = until stopped)", minutes, null, null},
                     {"New file at this many MB (blank = no limit)", maxFile, null, null},
                     {"Delete oldest beyond this many GB (blank = keep all)", keep, null, null},
-                    {"Folder or file to replay", folder, browse, play}, {"", lan, null, null}};
+                    {"Folder or file to replay", folder, browse, play},
+                    {"Address path to serve on", address, null, null}, {"", lan, null, null}};
             for (g.gridy = 0; g.gridy < rows.length; g.gridy++)
                 for (g.gridx = 0; g.gridx < 4; g.gridx++) {
                     Object o = rows[g.gridy][g.gridx];
@@ -1502,6 +1508,7 @@ public class RtspReplayer {
             "      -for 30m        stop after this long (default: until Ctrl+C)",
             "  java -jar rtsp-replayer.jar serve [options] PATH   replay a file or folder on a loop",
             "      -port 8554      RTSP port",
+            "      -path /a/b      address path to serve on, e.g. /axis-media/media.amp (default: /all)",
             "      -lan            let other computers connect (default: this PC only)");
 
     /** Reads a size such as 500MB or 20GB. */
@@ -1520,7 +1527,7 @@ public class RtspReplayer {
     }
 
     static void command(String[] args, Stop stop) throws IOException, InterruptedException {
-        Map<String, String> opt = new HashMap<>(Map.of("out", "recordings", "segment", "10m", "for", "0", "port", "8554", "max-file", "0", "keep", "0"));
+        Map<String, String> opt = new HashMap<>(Map.of("out", "recordings", "segment", "10m", "for", "0", "port", "8554", "path", "all", "max-file", "0", "keep", "0"));
         List<String> pos = new ArrayList<>();
         for (int i = 1; i < args.length; i++) {
             String k = args[i].replaceFirst("^--?", "");
@@ -1534,7 +1541,7 @@ public class RtspReplayer {
             new Recorder(pos.get(0), Path.of(opt.get("out")), ticks(opt.get("segment")), ticks(opt.get("for")),
                     size(opt.get("max-file")), size(opt.get("keep")), stop).record();
         else if (args[0].equals("serve"))
-            new Server(Path.of(pos.get(0)), opt.containsKey("lan"), Integer.parseInt(opt.get("port")), stop).serve();
+            new Server(Path.of(pos.get(0)), opt.containsKey("lan"), Integer.parseInt(opt.get("port")), opt.get("path"), stop).serve();
         else throw new IllegalArgumentException();
     }
 
