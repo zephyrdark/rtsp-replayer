@@ -1,0 +1,29 @@
+RTSP REPLAYER, JAVA VERSION (Java 17 or newer, no other libraries)
+
+WINDOW
+  Double-click rtsp-replayer.jar. If Windows does not open it with Java,
+  use the command line below instead.
+
+COMMAND LINE
+  java -jar rtsp-replayer.jar record "rtsp://user:password@192.168.1.64/path"
+      -out DIR        folder for recordings (default: recordings)
+      -segment 10m    start a new file this often (0 = one file)
+      -for 30m        stop after this long (default: until Ctrl+C)
+  java -jar rtsp-replayer.jar serve recordings
+      -port 8554      RTSP port
+      -lan            let other computers connect (default: this PC only)
+
+  Run "java -jar rtsp-replayer.jar" with no options to open the window.
+  The source file also runs directly, without the .jar:
+  java RtspReplayer.java serve recordings
+
+IN THE PLATE READER, use one of these as the camera address, over TCP:
+  rtsp://127.0.0.1:8554/all           every file, in name order, on a loop
+  rtsp://127.0.0.1:8554/<file name>   one file on a loop (no extension;
+                                      spaces become _)
+
+BUILD THE .JAR YOURSELF
+  javac --release 17 -d classes RtspReplayer.java
+  jar --create --file rtsp-replayer.jar --main-class RtspReplayer -C classes .
+
+With -lan, anyone on the network can view the footage: there is no login.
