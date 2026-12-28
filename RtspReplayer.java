@@ -877,6 +877,7 @@ public class RtspReplayer {
         final String url;
         final Path dir;
         final long segment, limit; // ticks, 0 = none
+        final long maxFile, keep; // bytes, 0 = none
         final Stop stop;
         Params params;
         int payloadType;
@@ -888,7 +889,10 @@ public class RtspReplayer {
         boolean begun;
         int files, gaps;
 
-        Recorder(String url, Path dir, long segment, long limit, Stop stop) {
+        Recorder(String url, Path dir, long segment, long limit, long maxFile, long keep, Stop stop) throws Fatal {
+            if (keep > 0 && maxFile > keep) throw new Fatal("the size of one file cannot be larger than the total to keep");
+            this.maxFile = maxFile;
+            this.keep = keep;
             this.url = url;
             this.dir = dir;
             this.segment = segment;
@@ -934,6 +938,34 @@ public class RtspReplayer {
             } catch (IOException e) { log("Could not finish %s: %s", path, e.getMessage()); }
             w = null;
             files++;
+        }
+
+        /**
+         * Deletes the oldest recordings until the folder is within the limit. Only files that still have
+         * the recorder's own name pattern count, so renamed clips are safe. The current file is never deleted.
+         */
+        private void prune() throws IOException {
+            List<Path> old;
+            try (Stream<Path> s = Files.list(dir)) {
+                old = s.filter(p -> p.getFileName().toString().matches("rec_\\d{4}-\\d\\d-\\d\\d_\\d\\d-\\d\\d-\\d\\d(_\\d+)?\\.mp4"))
+                        .filter(p -> !p.getFileName().equals(path.getFileName()) && Files.isRegularFile(p))
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString())).collect(Collectors.toList());
+            }
+            long sum = w.f.position() + w.data.size();
+            Map<Path, Long> sizes = new HashMap<>();
+            for (Path p : old) {
+                long n = Files.exists(p) ? Files.size(p) : 0;
+                sizes.put(p, n);
+                sum += n;
+            }
+            for (Path p : old) {
+                if (sum <= keep) return;
+                try {
+                    Files.deleteIfExists(p);
+                    sum -= sizes.get(p);
+                    log("Deleted old recording %s (%.1f MB)", p.getFileName(), sizes.get(p) / 1e6);
+                } catch (IOException e) { log("Could not delete %s; it may be in use", p.getFileName()); }
+            }
         }
 
         private void describe(String sdp) throws Fatal {
@@ -1055,7 +1087,8 @@ public class RtspReplayer {
             now += Math.abs((long) d) > 10L * CLOCK ? 3000 : d; // ignore jumps in the camera's clock
             last = ts;
             try {
-                if (w != null && key && segment > 0 && now - start >= segment) finish();
+                if (w != null && key && (segment > 0 && now - start >= segment
+                        || maxFile > 0 && w.f.position() + w.data.size() >= maxFile)) finish();
                 if (w == null) {
                     if (!key || !params.ready()) return;
                     String base = "rec_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"));
@@ -1068,6 +1101,7 @@ public class RtspReplayer {
                     report = System.nanoTime();
                 }
                 w.write(join(data), now - start, key);
+                if (key && keep > 0) prune();
             } catch (IOException e) { throw new Fatal("cannot write the recording: " + e.getMessage()); }
             if (System.nanoTime() - report > 10_000_000_000L) {
                 report = System.nanoTime();
@@ -1378,21 +1412,28 @@ public class RtspReplayer {
             t.start();
         }
 
+        static double amount(javax.swing.JTextField f, String what) throws Fatal {
+            String s = f.getText().strip();
+            if (s.isEmpty()) return 0;
+            if (!s.matches("[0-9]+([.][0-9]+)?")) throw new Fatal(what + " must be a number, or blank");
+            return Double.parseDouble(s);
+        }
+
         void show() {
             try { javax.swing.UIManager.setLookAndFeel(javax.swing.UIManager.getSystemLookAndFeelClassName()); } catch (Exception ignored) { }
             Path recordings = Path.of("recordings").toAbsolutePath();
             var url = new javax.swing.JTextField("rtsp://user:password@192.168.1.64/path", 40);
             var minutes = new javax.swing.JTextField(5);
+            var maxFile = new javax.swing.JTextField(5);
+            var keep = new javax.swing.JTextField(5);
             var folder = new javax.swing.JTextField(recordings.toString(), 40);
             var lan = new javax.swing.JCheckBox("Let other computers connect");
             var rec = new javax.swing.JButton("Record");
             var play = new javax.swing.JButton("Replay");
             var browse = new javax.swing.JButton("Browse...");
             rec.addActionListener(e -> toggle(rec, "Record", s -> {
-                String m = minutes.getText().strip();
-                double min;
-                try { min = m.isEmpty() ? 0 : Double.parseDouble(m); } catch (NumberFormatException x) { throw new Fatal("minutes must be a number"); }
-                new Recorder(url.getText(), recordings, 600L * CLOCK, (long) (min * 60 * CLOCK), s).record();
+                double min = amount(minutes, "minutes"), mb = amount(maxFile, "file size"), gb = amount(keep, "total to keep");
+                new Recorder(url.getText(), recordings, 600L * CLOCK, (long) (min * 60 * CLOCK), (long) (mb * 1e6), (long) (gb * 1e9), s).record();
             }));
             play.addActionListener(e -> {
                 String p = folder.getText().strip();
@@ -1409,6 +1450,8 @@ public class RtspReplayer {
             g.insets = new java.awt.Insets(4, 4, 4, 4);
             g.fill = java.awt.GridBagConstraints.HORIZONTAL;
             Object[][] rows = {{"Camera address", url, null, rec}, {"Minutes (blank = until stopped)", minutes, null, null},
+                    {"New file at this many MB (blank = no limit)", maxFile, null, null},
+                    {"Delete oldest beyond this many GB (blank = keep all)", keep, null, null},
                     {"Folder or file to replay", folder, browse, play}, {"", lan, null, null}};
             for (g.gridy = 0; g.gridy < rows.length; g.gridy++)
                 for (g.gridx = 0; g.gridx < 4; g.gridx++) {
@@ -1454,10 +1497,22 @@ public class RtspReplayer {
             "  java -jar rtsp-replayer.jar record [options] URL   save a camera stream to MP4",
             "      -out DIR        folder for recordings (default: recordings)",
             "      -segment 10m    start a new file this often (0 = one file)",
+            "      -max-file 500MB also start a new file at this size (default: no limit)",
+            "      -keep 20GB      delete the oldest recordings beyond this total (default: keep all)",
             "      -for 30m        stop after this long (default: until Ctrl+C)",
             "  java -jar rtsp-replayer.jar serve [options] PATH   replay a file or folder on a loop",
             "      -port 8554      RTSP port",
             "      -lan            let other computers connect (default: this PC only)");
+
+    /** Reads a size such as 500MB or 20GB. */
+    static long size(String s) {
+        String u = s.toUpperCase(Locale.ROOT);
+        if (u.equals("0")) return 0;
+        if (!u.matches("[0-9.]+[MG]B")) throw new IllegalArgumentException();
+        double v = Double.parseDouble(u.substring(0, u.length() - 2)) * (u.endsWith("GB") ? 1e9 : 1e6);
+        if (v < 1e6) throw new IllegalArgumentException();
+        return (long) v;
+    }
 
     static long ticks(String s) {
         double v = Double.parseDouble(s.replaceFirst("[smh]$", ""));
@@ -1465,7 +1520,7 @@ public class RtspReplayer {
     }
 
     static void command(String[] args, Stop stop) throws IOException, InterruptedException {
-        Map<String, String> opt = new HashMap<>(Map.of("out", "recordings", "segment", "10m", "for", "0", "port", "8554"));
+        Map<String, String> opt = new HashMap<>(Map.of("out", "recordings", "segment", "10m", "for", "0", "port", "8554", "max-file", "0", "keep", "0"));
         List<String> pos = new ArrayList<>();
         for (int i = 1; i < args.length; i++) {
             String k = args[i].replaceFirst("^--?", "");
@@ -1476,7 +1531,8 @@ public class RtspReplayer {
         }
         if (pos.size() != 1) throw new IllegalArgumentException();
         if (args[0].equals("record"))
-            new Recorder(pos.get(0), Path.of(opt.get("out")), ticks(opt.get("segment")), ticks(opt.get("for")), stop).record();
+            new Recorder(pos.get(0), Path.of(opt.get("out")), ticks(opt.get("segment")), ticks(opt.get("for")),
+                    size(opt.get("max-file")), size(opt.get("keep")), stop).record();
         else if (args[0].equals("serve"))
             new Server(Path.of(pos.get(0)), opt.containsKey("lan"), Integer.parseInt(opt.get("port")), stop).serve();
         else throw new IllegalArgumentException();

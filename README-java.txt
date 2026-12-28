@@ -8,6 +8,9 @@ COMMAND LINE
   java -jar rtsp-replayer.jar record "rtsp://user:password@192.168.1.64/path"
       -out DIR        folder for recordings (default: recordings)
       -segment 10m    start a new file this often (0 = one file)
+      -max-file 500MB also start a new file at this size (default: no limit)
+      -keep 20GB      delete the oldest recordings beyond this total
+                      (default: keep all)
       -for 30m        stop after this long (default: until Ctrl+C)
   java -jar rtsp-replayer.jar serve recordings
       -port 8554      RTSP port
@@ -16,6 +19,11 @@ COMMAND LINE
   Run "java -jar rtsp-replayer.jar" with no options to open the window.
   The source file also runs directly, without the .jar:
   java RtspReplayer.java serve recordings
+
+ROLLING RECORDINGS
+  -keep deletes files permanently. It only touches files in the recordings
+  folder that still have their original rec_DATE_TIME.mp4 name, so rename a
+  clip, or move it, to protect it. Use a separate folder for each camera.
 
 IN THE PLATE READER, use one of these as the camera address, over TCP:
   rtsp://127.0.0.1:8554/all           every file, in name order, on a loop
