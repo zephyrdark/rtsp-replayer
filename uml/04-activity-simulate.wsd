@@ -1,0 +1,41 @@
+@startuml 04-activity-simulate
+start
+:Check the options;
+if (Valid?) then (no)
+  :Show the error;
+  stop
+endif
+:List the pictures in name order;
+if (Any .jpg, .png, .bmp or .gif?) then (no)
+  :Show the error;
+  stop
+endif
+if (-out given?) then (yes)
+  if (Folder new or empty?) then (no)
+    :Show the error;
+    stop
+  endif
+  :Use that folder;
+else (no)
+  :Create a temporary folder;
+endif
+partition "For each picture, up to 4 at once" {
+  :Read the picture and turn it upright;
+  if (Readable?) then (yes)
+    :Choose the plate text;
+    :Draw the plate on the picture;
+    :Make the clip (see 5.2);
+  else (no)
+    :Log and skip it;
+  endif
+}
+if (At least one clip?) then (no)
+  :Show the error;
+else (yes)
+  :Serve the folder on a loop until stopped;
+endif
+if (Temporary folder?) then (yes)
+  :Delete it;
+endif
+stop
+@enduml

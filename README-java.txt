@@ -26,6 +26,38 @@ ROLLING RECORDINGS
   folder that still have their original rec_DATE_TIME.mp4 name, so rename a
   clip, or move it, to protect it. Use a separate folder for each camera.
 
+SIMULATED CARS
+  Streams a folder of front-facing car pictures as cars driving towards the
+  camera, with text drawn on each one as a number plate.
+
+  java -jar rtsp-replayer.jar simulate cars
+      -move on|off    drive from top to bottom (default: on; off = centred)
+      -grow on|off    grow from small to big (default: on; off = one size)
+      -start-size 16  picture width at the start, in % of the video width
+      -end-size 65    width at the end, and throughout with -grow off
+      -seconds 6      time each car takes
+      -text-from W    where the plate text comes from:
+                        default   ABC1234
+                        input     the -text string, on every picture
+                        filename  each picture's file name, no extension
+                        none      no plate
+      -text "SGX 12"  the string to use (implies -text-from input)
+      -plate-up 40    pixels from the bottom edge of the picture up to the
+                      bottom of the plate, counted in the original picture
+                      (default: 6% of the picture's height)
+      -plate-width 28 plate width, in % of the picture width
+      -plate-style S  white, black or yellow (default: white)
+      -resolution 1920x1080   -fps 25
+      -out DIR        keep the clips as MP4 files in this new, empty folder
+      -port, -path and -lan work as for serve
+
+  Pictures: .jpg, .png, .bmp or .gif. They play in name order, with a second
+  of empty road between cars. PNG cut-outs with a transparent background look
+  best; other pictures move as a rectangle. If the picture already shows a real
+  plate, use -plate-up to cover it, or the reader may report both.
+  The clips are made once at the start, a few seconds per picture. Stop and
+  start again after changing the pictures or options.
+
 IN THE PLATE READER, use one of these as the camera address, over TCP:
   rtsp://127.0.0.1:8554/all           every file, in name order, on a loop
   rtsp://127.0.0.1:8554/<file name>   one file on a loop (no extension;

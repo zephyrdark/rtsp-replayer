@@ -1,0 +1,86 @@
+@startuml 03-classes
+hide empty members
+class RtspReplayer {
+  +main(args)
+  ~command(args, stop)
+}
+class Window {
+  ~show()
+}
+class Recorder {
+  segment, limit, maxFile, keep
+  ~record()
+  -run()
+  -frame()
+  -prune()
+}
+class Camera {
+  ~connect()
+  ~call(method, uri)
+}
+class Depacketizer {
+  ~push(packet)
+}
+class Simulator {
+  move, grow : boolean
+  seconds, startSize, endSize
+  textFrom, text, style
+  plateUp, plateWidth
+  ~serve()
+  -render() : Path
+  -clip(picture, plate, target)
+  -plate(image, text)
+}
+class Encoder {
+  sps, pps
+  ~encode(rgb, key) : NAL unit
+}
+class Mp4Writer {
+  ~write(frame, time, key)
+  ~close()
+}
+class Server {
+  port, lan, alias
+  ~clips(name) : List<Clip>
+  ~serve()
+}
+class Session {
+  -handle(method, url)
+  -stream()
+}
+class Clip {
+  name, duration
+  samples : List<Sample>
+}
+class Params {
+  ~fmtp()
+}
+enum Codec {
+  H264
+  H265
+}
+class Stop {
+  ~now()
+}
+
+RtspReplayer ..> Window
+RtspReplayer ..> Recorder
+RtspReplayer ..> Server
+RtspReplayer ..> Simulator
+Window ..> Recorder
+Window ..> Server
+Window ..> Simulator
+Recorder ..> Camera
+Recorder ..> Depacketizer
+Recorder o-- Mp4Writer
+Simulator ..> Encoder
+Simulator ..> Mp4Writer
+Simulator ..> Server
+Server "1" ..> "*" Session
+Session --> "1..*" Clip
+Mp4Writer --> Params
+Clip --> Params
+Params --> Codec
+Recorder --> Stop
+Server --> Stop
+@enduml

@@ -1,0 +1,27 @@
+@startuml 06-activity-plate-text
+start
+if (-text-from given?) then (yes)
+  :Use that source;
+elseif (-text given?) then (yes)
+  :Source is "input";
+else (no)
+  :Source is "default";
+endif
+if (Source?) then (default)
+  :ABC1234;
+elseif (input) then (input)
+  :The -text string,
+  the same on every picture;
+elseif (filename) then (filename)
+  :The picture's file name
+  without its extension;
+else (none)
+  :No plate is drawn;
+  stop
+endif
+:Place the plate at the bottom middle,
+-plate-up pixels above the bottom edge;
+:Widen the plate for long text, up to 96% of
+the picture, then narrow the letters;
+stop
+@enduml

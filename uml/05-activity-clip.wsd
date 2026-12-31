@@ -1,0 +1,31 @@
+@startuml 05-activity-clip
+start
+:Draw the plain road once;
+:Scale the car to its largest size,
+then make half sizes for clean shrinking;
+while (More frames?) is (yes)
+  :Copy the road;
+  if (Within the car's time in view?) then (yes)
+    if (Grow?) then (on)
+      :Width goes from start size to end size;
+    else (off)
+      :Width stays at end size;
+    endif
+    if (Move?) then (on)
+      :Goes from above the top edge
+      to below the bottom edge;
+    else (off)
+      :Stays centred;
+    endif
+    :Draw the car, centred left to right;
+  else (no)
+    :Leave the road empty
+    (half a second at each end);
+  endif
+  :Encode the frame
+  (keyframe every 2 seconds);
+  :Add it to the MP4 file;
+endwhile (no)
+:Close the MP4 file;
+stop
+@enduml

@@ -15,12 +15,13 @@ import java.util.stream.Stream;
 
 /**
  * Records an RTSP camera to MP4, and replays MP4 files as an RTSP camera on a loop.
+ * Can also turn car pictures into simulated cars driving towards the camera.
  * Java 17, standard library only.
  *
  * Run it either way:   java -jar rtsp-replayer.jar     or     java RtspReplayer.java
  *
  * Sections: Codec (H.264/H.265), Mp4Writer, Clip (MP4 reader), Camera (RTSP client),
- * Recorder, Server (RTSP server), Window (Swing), main.
+ * Recorder, Server (RTSP server), Encoder (H.264), Simulator (car pictures), Window (Swing), main.
  */
 public class RtspReplayer {
     static final int CLOCK = 90000; // ticks per second, for RTP and for our MP4 files
@@ -1390,6 +1391,906 @@ public class RtspReplayer {
         }
     }
 
+    // ------------------------------------------------------------------ H.264 encoder
+
+    static class BitWriter {
+        byte[] b = new byte[1 << 16];
+        int n, held;
+        long acc;
+        void u(int bits, long v) {
+            acc = acc << bits | v & (1L << bits) - 1;
+            for (held += bits; held >= 8; held -= 8) {
+                if (n == b.length) b = Arrays.copyOf(b, 2 * n);
+                b[n++] = (byte) (acc >> held - 8);
+            }
+        }
+        void ue(int v) { int k = 32 - Integer.numberOfLeadingZeros(v + 1); u(k - 1, 0); u(k, v + 1); }
+        void se(int v) { ue(v > 0 ? 2 * v - 1 : -2 * v); }
+        static int seBits(int v) { return 2 * (32 - Integer.numberOfLeadingZeros((v > 0 ? 2 * v - 1 : -2 * v) + 1)) - 1; }
+
+        /** Ends the unit and returns it with its header byte and escape bytes. */
+        byte[] nal(int header) {
+            u(1, 1);
+            if (held > 0) u(8 - held, 0);
+            byte[] out = new byte[n + n / 2 + 2];
+            int k = 0, z = 0;
+            out[k++] = (byte) header;
+            for (int i = 0; i < n; i++) {
+                if (z == 2 && (b[i] & 255) <= 3) { out[k++] = 3; z = 0; }
+                z = b[i] == 0 ? z + 1 : 0;
+                out[k++] = b[i];
+            }
+            return Arrays.copyOf(out, k);
+        }
+    }
+
+    /**
+     * A small H.264 encoder: Constrained Baseline profile, constant quality, one reference frame,
+     * 16x16 blocks with quarter-pixel motion. It exists so that pictures can be streamed without FFmpeg.
+     */
+    static class Encoder {
+        static final int PAD = 32, QP = 23;
+        static final int[] ZIGZAG = {0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15};
+        static final int[][] MF = {{13107, 5243, 8066}, {11916, 4660, 7490}, {10082, 4194, 6554}, {9362, 3647, 5825}, {8192, 3355, 5243}, {7282, 2893, 4559}};
+        static final int[][] SCALE = {{10, 16, 13}, {11, 18, 14}, {13, 20, 16}, {14, 23, 18}, {16, 25, 20}, {18, 29, 23}};
+        static final int[] CBP = new int[48]; // coded block pattern to code number, for inter blocks
+        // Variable-length codes from the H.264 standard, tables 9-5 and 9-7 to 9-10. Each entry is a length or a value.
+        static final int[][] TOKEN_LEN = {
+                {1, 0, 0, 0, 6, 2, 0, 0, 8, 6, 3, 0, 9, 8, 7, 5, 10, 9, 8, 6, 11, 10, 9, 7, 13, 11, 10, 8, 13, 13, 11, 9, 13, 13, 13, 10,
+                        14, 14, 13, 11, 14, 14, 14, 13, 15, 15, 14, 14, 15, 15, 15, 14, 16, 15, 15, 15, 16, 16, 16, 15, 16, 16, 16, 16, 16, 16, 16, 16},
+                {2, 0, 0, 0, 6, 2, 0, 0, 6, 5, 3, 0, 7, 6, 6, 4, 8, 6, 6, 4, 8, 7, 7, 5, 9, 8, 8, 6, 11, 9, 9, 6, 11, 11, 11, 7,
+                        12, 11, 11, 9, 12, 12, 12, 11, 12, 12, 12, 11, 13, 13, 13, 12, 13, 13, 13, 13, 13, 14, 13, 13, 14, 14, 14, 13, 14, 14, 14, 14},
+                {4, 0, 0, 0, 6, 4, 0, 0, 6, 5, 4, 0, 6, 5, 5, 4, 7, 5, 5, 4, 7, 5, 5, 4, 7, 6, 6, 4, 7, 6, 6, 4, 8, 7, 7, 5,
+                        8, 8, 7, 6, 9, 8, 8, 7, 9, 9, 8, 8, 9, 9, 9, 8, 10, 9, 9, 9, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10},
+                {2, 0, 0, 0, 6, 1, 0, 0, 6, 6, 3, 0, 6, 7, 7, 6, 6, 8, 8, 7}};
+        static final int[][] TOKEN = {
+                {1, 0, 0, 0, 5, 1, 0, 0, 7, 4, 1, 0, 7, 6, 5, 3, 7, 6, 5, 3, 7, 6, 5, 4, 15, 6, 5, 4, 11, 14, 5, 4, 8, 10, 13, 4,
+                        15, 14, 9, 4, 11, 10, 13, 12, 15, 14, 9, 12, 11, 10, 13, 8, 15, 1, 9, 12, 11, 14, 13, 8, 7, 10, 9, 12, 4, 6, 5, 8},
+                {3, 0, 0, 0, 11, 2, 0, 0, 7, 7, 3, 0, 7, 10, 9, 5, 7, 6, 5, 4, 4, 6, 5, 6, 7, 6, 5, 8, 15, 6, 5, 4, 11, 14, 13, 4,
+                        15, 10, 9, 4, 11, 14, 13, 12, 8, 10, 9, 8, 15, 14, 13, 12, 11, 10, 9, 12, 7, 11, 6, 8, 9, 8, 10, 1, 7, 6, 5, 4},
+                {15, 0, 0, 0, 15, 14, 0, 0, 11, 15, 13, 0, 8, 12, 14, 12, 15, 10, 11, 11, 11, 8, 9, 10, 9, 14, 13, 9, 8, 10, 9, 8, 15, 14, 13, 13,
+                        11, 14, 10, 12, 15, 10, 13, 12, 11, 14, 9, 12, 8, 10, 13, 8, 13, 7, 9, 12, 9, 12, 11, 10, 5, 8, 7, 6, 1, 4, 3, 2},
+                {1, 0, 0, 0, 7, 1, 0, 0, 4, 6, 1, 0, 3, 3, 2, 5, 2, 3, 2, 0}};
+        static final int[][] ZEROS_LEN = {{1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9}, {3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6},
+                {4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6}, {5, 3, 4, 4, 3, 3, 3, 4, 3, 4, 5, 5, 5}, {4, 4, 4, 3, 3, 3, 3, 3, 4, 5, 4, 5},
+                {6, 5, 3, 3, 3, 3, 3, 3, 4, 3, 6}, {6, 5, 3, 3, 3, 2, 3, 4, 3, 6}, {6, 4, 5, 3, 2, 2, 3, 3, 6}, {6, 6, 4, 2, 2, 3, 2, 5},
+                {5, 5, 3, 2, 2, 2, 4}, {4, 4, 3, 3, 1, 3}, {4, 4, 2, 1, 3}, {3, 3, 1, 2}, {2, 2, 1}, {1, 1}};
+        static final int[][] ZEROS = {{1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1}, {7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0},
+                {5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0}, {3, 7, 5, 4, 6, 5, 4, 3, 3, 2, 2, 1, 0}, {5, 4, 3, 7, 6, 5, 4, 3, 2, 1, 1, 0},
+                {1, 1, 7, 6, 5, 4, 3, 2, 1, 1, 0}, {1, 1, 5, 4, 3, 3, 2, 1, 1, 0}, {1, 1, 1, 3, 3, 2, 2, 1, 0}, {1, 0, 1, 3, 2, 1, 1, 1},
+                {1, 0, 1, 3, 2, 1, 1}, {0, 1, 1, 2, 1, 3}, {0, 1, 1, 1, 1}, {0, 1, 1, 1}, {0, 1, 1}, {0, 1}};
+        static final int[][] ZEROS_DC_LEN = {{1, 2, 3, 3}, {1, 2, 2}, {1, 1}}, ZEROS_DC = {{1, 1, 1, 0}, {1, 1, 0}, {1, 0}};
+        static final int[][] RUN_LEN = {{1, 1}, {1, 2, 2}, {2, 2, 2, 2}, {2, 2, 2, 3, 3}, {2, 2, 3, 3, 3, 3}, {2, 3, 3, 3, 3, 3, 3},
+                {3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11}};
+        static final int[][] RUN = {{1, 0}, {1, 1, 0}, {3, 2, 1, 0}, {3, 2, 1, 1, 0}, {3, 2, 3, 2, 1, 0}, {3, 0, 1, 3, 2, 5, 4},
+                {7, 6, 5, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1}};
+        static {
+            int[] order = {0, 16, 1, 2, 4, 8, 32, 3, 5, 10, 12, 15, 47, 7, 11, 13, 14, 6, 9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46,
+                    17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41};
+            for (int i = 0; i < 48; i++) CBP[order[i]] = i;
+        }
+
+        final int w, h, mw, mh, fps;
+        final int[] stride, origin; // of the Y, U and V planes, which have a border of repeated edge pixels
+        final byte[][] cur;
+        byte[][] rec, ref;
+        final byte[] halfH, halfV, halfHV; // the reference picture between its pixels
+        final int[] mx, my, oldX, oldY;
+        final boolean[] inter;
+        final int[][] nz = new int[3][]; // coefficients coded per 4x4 block, which select the next code table
+        final byte[] sps, pps;
+        BitWriter out;
+        int frameNum, idr, skipRun;
+
+        Encoder(int w, int h, int fps) {
+            this.w = w;
+            this.h = h;
+            this.fps = fps;
+            mw = (w + 15) / 16;
+            mh = (h + 15) / 16;
+            int s = mw * 16 + 2 * PAD, sc = s / 2;
+            stride = new int[]{s, sc, sc};
+            origin = new int[]{PAD * s + PAD, PAD / 2 * sc + PAD / 2, PAD / 2 * sc + PAD / 2};
+            cur = planes();
+            rec = planes();
+            ref = planes();
+            halfH = new byte[cur[0].length];
+            halfV = new byte[cur[0].length];
+            halfHV = new byte[cur[0].length];
+            mx = new int[mw * mh];
+            my = new int[mw * mh];
+            oldX = new int[mw * mh];
+            oldY = new int[mw * mh];
+            inter = new boolean[mw * mh];
+            nz[0] = new int[16 * mw * mh];
+            nz[1] = new int[4 * mw * mh];
+            nz[2] = new int[4 * mw * mh];
+            sps = sps();
+            pps = pps();
+        }
+
+        private byte[][] planes() {
+            int rows = mh * 16 + 2 * PAD;
+            return new byte[][]{new byte[stride[0] * rows], new byte[stride[1] * rows / 2], new byte[stride[2] * rows / 2]};
+        }
+
+        private int level() {
+            int[][] t = {{30, 1620, 40500}, {31, 3600, 108000}, {32, 5120, 216000}, {40, 8192, 245760}, {42, 8704, 522240}, {50, 22080, 589824}, {51, 36864, 983040}, {52, 36864, 2073600}};
+            for (int[] l : t)
+                if (mw * mh <= l[1] && mw * mh * fps <= l[2] && Math.max(mw, mh) <= Math.sqrt(8.0 * l[1])) return l[0];
+            return 52;
+        }
+
+        private byte[] sps() {
+            BitWriter b = new BitWriter();
+            b.u(24, 66 << 16 | 0xc0 << 8 | level());
+            for (int v : new int[]{0, 0, 2, 1}) b.ue(v); // id, frame number size, picture order type, reference frames
+            b.u(1, 0);
+            b.ue(mw - 1);
+            b.ue(mh - 1);
+            b.u(2, 3);
+            boolean crop = w != mw * 16 || h != mh * 16;
+            b.u(1, crop ? 1 : 0);
+            if (crop) for (int v : new int[]{0, (mw * 16 - w) / 2, 0, (mh * 16 - h) / 2}) b.ue(v);
+            b.u(1, 1); // extra information: square pixels, BT.601 colour, frame rate, no reordering
+            b.u(1, 1);
+            b.u(8, 1);
+            b.u(1, 0);
+            b.u(1, 1);
+            b.u(5, 5 << 2 | 1);
+            b.u(24, 0x060606);
+            b.u(1, 0);
+            b.u(1, 1);
+            b.u(32, 1);
+            b.u(32, 2L * fps);
+            b.u(1, 1);
+            b.u(3, 0);
+            b.u(2, 3);
+            for (int v : new int[]{0, 0, 11, 11, 0, 1}) b.ue(v);
+            return b.nal(0x67);
+        }
+
+        private byte[] pps() {
+            BitWriter b = new BitWriter();
+            b.ue(0);
+            b.ue(0);
+            b.u(2, 0);
+            for (int i = 0; i < 3; i++) b.ue(0);
+            b.u(3, 0);
+            for (int i = 0; i < 3; i++) b.se(0);
+            b.u(3, 4); // deblocking is switched off in each slice
+            return b.nal(0x68);
+        }
+
+        /** Encodes one picture of w x h RGB pixels and returns it as a single NAL unit. */
+        byte[] encode(int[] rgb, boolean key) {
+            load(rgb);
+            if (key) frameNum = 0;
+            else halves();
+            out = new BitWriter();
+            out.ue(0);
+            out.ue(key ? 7 : 5);
+            out.ue(0);
+            out.u(4, frameNum);
+            if (key) { out.ue(idr); idr ^= 1; out.u(2, 0); }
+            else out.u(3, 0);
+            out.se(QP - 26);
+            out.ue(1);
+            System.arraycopy(mx, 0, oldX, 0, mx.length);
+            System.arraycopy(my, 0, oldY, 0, my.length);
+            skipRun = 0;
+            for (int y = 0; y < mh; y++) for (int x = 0; x < mw; x++) block(x, y, key);
+            if (skipRun > 0) out.ue(skipRun);
+            for (int p = 0; p < 3; p++) border(rec[p], p);
+            byte[][] t = ref;
+            ref = rec;
+            rec = t;
+            frameNum = frameNum + 1 & 15;
+            return out.nal(key ? 0x65 : 0x61);
+        }
+
+        private void load(int[] rgb) {
+            for (int y = 0; y < mh * 16; y++)
+                for (int x = 0, o = origin[0] + y * stride[0], in = Math.min(y, h - 1) * w; x < mw * 16; x++) {
+                    int c = rgb[in + Math.min(x, w - 1)];
+                    cur[0][o + x] = (byte) ((66 * (c >> 16 & 255) + 129 * (c >> 8 & 255) + 25 * (c & 255) + 4224) >> 8);
+                }
+            for (int y = 0; y < mh * 8; y++)
+                for (int x = 0, o = origin[1] + y * stride[1]; x < mw * 8; x++) {
+                    int r = 0, g = 0, b = 0;
+                    for (int k = 0; k < 4; k++) {
+                        int c = rgb[Math.min(2 * y + (k >> 1), h - 1) * w + Math.min(2 * x + (k & 1), w - 1)];
+                        r += c >> 16 & 255;
+                        g += c >> 8 & 255;
+                        b += c & 255;
+                    }
+                    cur[1][o + x] = (byte) ((-38 * r - 74 * g + 112 * b + 131584) >> 10);
+                    cur[2][o + x] = (byte) ((112 * r - 94 * g - 18 * b + 131584) >> 10);
+                }
+        }
+
+        private void border(byte[] a, int p) {
+            int s = stride[p], pad = p == 0 ? PAD : PAD / 2, pw = s - 2 * pad, rows = a.length / s;
+            for (int y = pad; y < rows - pad; y++) {
+                Arrays.fill(a, y * s, y * s + pad, a[y * s + pad]);
+                Arrays.fill(a, y * s + pad + pw, (y + 1) * s, a[y * s + pad + pw - 1]);
+            }
+            for (int y = 0; y < pad; y++) {
+                System.arraycopy(a, pad * s, a, y * s, s);
+                System.arraycopy(a, (rows - pad - 1) * s, a, (rows - 1 - y) * s, s);
+            }
+        }
+
+        private static byte clip(int v) { return (byte) (v < 0 ? 0 : Math.min(v, 255)); }
+        private static int six(int a, int b, int c, int d, int e, int f) { return a - 5 * b + 20 * c + 20 * d - 5 * e + f; }
+
+        private void halves() {
+            byte[] a = ref[0];
+            int s = stride[0], rows = a.length / s;
+            int[] v = new int[s];
+            for (int y = 2; y < rows - 3; y++) {
+                for (int x = 0, o = y * s; x < s; x++, o++) {
+                    v[x] = six(a[o - 2 * s] & 255, a[o - s] & 255, a[o] & 255, a[o + s] & 255, a[o + 2 * s] & 255, a[o + 3 * s] & 255);
+                    halfV[o] = clip(v[x] + 16 >> 5);
+                }
+                for (int x = 2, o = y * s + 2; x < s - 3; x++, o++) {
+                    halfH[o] = clip(six(a[o - 2] & 255, a[o - 1] & 255, a[o] & 255, a[o + 1] & 255, a[o + 2] & 255, a[o + 3] & 255) + 16 >> 5);
+                    halfHV[o] = clip(six(v[x - 2], v[x - 1], v[x], v[x + 1], v[x + 2], v[x + 3]) + 512 >> 10);
+                }
+            }
+        }
+
+        // ---- prediction
+
+        private final byte[][] pred = {new byte[256], new byte[64], new byte[64]}, best = {new byte[256], new byte[64], new byte[64]};
+
+        private boolean inRange(int x, int y, int vx, int vy) {
+            int px = x * 16 + (vx >> 2), py = y * 16 + (vy >> 2);
+            return px >= -24 && py >= -24 && px <= mw * 16 + 7 && py <= mh * 16 + 7;
+        }
+
+        /** Luma from the reference picture, moved by a vector in quarter pixels. */
+        private void moveLuma(int x, int y, int vx, int vy, byte[] d) {
+            int s = stride[0], o = origin[0] + (y * 16 + (vy >> 2)) * s + x * 16 + (vx >> 2), fx = vx & 3, fy = vy & 3;
+            byte[] g = ref[0], a, b;
+            int ao = o, bo = o;
+            if (fx == 0 && fy == 0) { a = b = g; }
+            else if (fy == 0) { a = halfH; b = fx == 2 ? halfH : g; if (fx == 3) bo++; }
+            else if (fx == 0) { a = halfV; b = fy == 2 ? halfV : g; if (fy == 3) bo += s; }
+            else if (fx == 2) { a = halfHV; b = fy == 2 ? halfHV : halfH; if (fy == 3) bo += s; }
+            else if (fy == 2) { a = halfHV; b = halfV; if (fx == 3) bo++; }
+            else { a = halfH; b = halfV; if (fy == 3) ao += s; if (fx == 3) bo++; }
+            for (int i = 0, k = 0; i < 16; i++, ao += s, bo += s)
+                if (a == b) { System.arraycopy(a, ao, d, k, 16); k += 16; }
+                else for (int j = 0; j < 16; j++) d[k++] = (byte) ((a[ao + j] & 255) + (b[bo + j] & 255) + 1 >> 1);
+        }
+
+        private void moveChroma(int x, int y, int vx, int vy) {
+            int s = stride[1], o = origin[1] + (y * 8 + (vy >> 3)) * s + x * 8 + (vx >> 3), fx = vx & 7, fy = vy & 7;
+            for (int p = 1; p < 3; p++) {
+                byte[] a = ref[p];
+                for (int i = 0, k = 0; i < 8; i++)
+                    for (int j = 0, q = o + i * s; j < 8; j++, q++)
+                        pred[p][k++] = (byte) ((8 - fx) * (8 - fy) * (a[q] & 255) + fx * (8 - fy) * (a[q + 1] & 255)
+                                + (8 - fx) * fy * (a[q + s] & 255) + fx * fy * (a[q + s + 1] & 255) + 32 >> 6);
+            }
+        }
+
+        private int sad(int x, int y, byte[] d, int limit) {
+            int sum = 0, o = origin[0] + y * 16 * stride[0] + x * 16;
+            byte[] c = cur[0];
+            for (int i = 0; i < 256 && sum < limit; i += 16, o += stride[0])
+                for (int j = 0; j < 16; j++) sum += Math.abs((c[o + j] & 255) - (d[i + j] & 255));
+            return sum;
+        }
+
+        private int px, py, sx, sy; // predicted vector, and the vector a skipped block would use
+
+        private void predictVector(int x, int y) {
+            int i = y * mw + x;
+            int a = x > 0 ? i - 1 : -1, b = y > 0 ? i - mw : -1, c = y == 0 ? -1 : x + 1 < mw ? i - mw + 1 : x > 0 ? i - mw - 1 : -1;
+            boolean ra = a >= 0 && inter[a], rb = b >= 0 && inter[b], rc = c >= 0 && inter[c];
+            int ax = ra ? mx[a] : 0, ay = ra ? my[a] : 0, bx = rb ? mx[b] : 0, by = rb ? my[b] : 0, cx = rc ? mx[c] : 0, cy = rc ? my[c] : 0;
+            if (b < 0 && c < 0 && a >= 0 || ra && !rb && !rc) { px = ax; py = ay; }
+            else if (rb && !ra && !rc) { px = bx; py = by; }
+            else if (rc && !ra && !rb) { px = cx; py = cy; }
+            else {
+                px = Math.max(Math.min(ax, bx), Math.min(Math.max(ax, bx), cx));
+                py = Math.max(Math.min(ay, by), Math.min(Math.max(ay, by), cy));
+            }
+            boolean still = a < 0 || b < 0 || ra && ax == 0 && ay == 0 || rb && bx == 0 && by == 0;
+            sx = still ? 0 : px;
+            sy = still ? 0 : py;
+        }
+
+        private int bestX, bestY, bestCost;
+        private final byte[] trial = new byte[256];
+
+        private void tryVector(int x, int y, int vx, int vy) {
+            if (!inRange(x, y, vx, vy) || Math.abs(vx) > 400 || Math.abs(vy) > 400) return;
+            int cost = 4 * (BitWriter.seBits(vx - px) + BitWriter.seBits(vy - py));
+            if (cost >= bestCost) return;
+            moveLuma(x, y, vx, vy, trial);
+            cost += sad(x, y, trial, bestCost - cost);
+            if (cost < bestCost) { bestCost = cost; bestX = vx; bestY = vy; }
+        }
+
+        private void search(int x, int y) {
+            int i = y * mw + x;
+            bestCost = Integer.MAX_VALUE;
+            tryVector(x, y, 0, 0);
+            tryVector(x, y, px & ~3, py & ~3);
+            for (int k : new int[]{x > 0 ? i - 1 : -1, y > 0 ? i - mw : -1, y > 0 && x + 1 < mw ? i - mw + 1 : -1})
+                if (k >= 0) tryVector(x, y, mx[k] & ~3, my[k] & ~3);
+            for (int k : new int[]{i, x + 1 < mw ? i + 1 : i, y + 1 < mh ? i + mw : i}) tryVector(x, y, oldX[k] & ~3, oldY[k] & ~3);
+            for (int step : new int[]{16, 4, 2, 1})
+                for (int n = 0; n < (step > 2 ? 24 : 1); n++) {
+                    int cx = bestX, cy = bestY;
+                    for (int d = 0; d < 9; d++)
+                        if (d != 4 && (step < 4 || step == 16 || d % 2 == 1)) tryVector(x, y, cx + (d % 3 - 1) * step, cy + (d / 3 - 1) * step);
+                    if (bestX == cx && bestY == cy) break;
+                }
+        }
+
+        /** Predicts from the pixels above and to the left; returns the best of vertical (0), horizontal (1) and average (2). */
+        private int intra(int x, int y) {
+            byte[] r = rec[0];
+            int s = stride[0], o = origin[0] + y * 16 * s + x * 16, mode = 2, sum = 0, n = 0;
+            bestCost = Integer.MAX_VALUE;
+            if (y > 0) { n++; for (int j = 0; j < 16; j++) sum += r[o - s + j] & 255; }
+            if (x > 0) { n++; for (int j = 0; j < 16; j++) sum += r[o - 1 + j * s] & 255; }
+            for (int m = 2; m >= 0; m--) {
+                if (m == 0 && y == 0 || m == 1 && x == 0) continue;
+                for (int i = 0; i < 16; i++)
+                    if (m == 0) System.arraycopy(r, o - s, trial, 16 * i, 16);
+                    else Arrays.fill(trial, 16 * i, 16 * i + 16, m == 1 ? r[o - 1 + i * s] : (byte) (n == 0 ? 128 : n == 1 ? sum + 8 >> 4 : sum + 16 >> 5));
+                int cost = sad(x, y, trial, bestCost);
+                if (cost < bestCost) { bestCost = cost; mode = m; System.arraycopy(trial, 0, best[0], 0, 256); }
+            }
+            return mode;
+        }
+
+        private void intraChroma(int x, int y) {
+            int s = stride[1], o = origin[1] + y * 8 * s + x * 8;
+            for (int p = 1; p < 3; p++)
+                for (int b = 0; b < 4; b++) {
+                    int bx = b & 1, by = b >> 1, top = 0, left = 0;
+                    for (int j = 0; j < 4; j++) {
+                        if (y > 0) top += rec[p][o - s + bx * 4 + j] & 255;
+                        if (x > 0) left += rec[p][o - 1 + (by * 4 + j) * s] & 255;
+                    }
+                    int v;
+                    if (x == 0 && y == 0) v = 128;
+                    else if (x > 0 && y > 0 && bx == by) v = top + left + 4 >> 3;
+                    else if (y > 0 && (x == 0 || bx == 1)) v = top + 2 >> 2;
+                    else v = left + 2 >> 2;
+                    for (int j = 0; j < 4; j++) Arrays.fill(pred[p], (by * 4 + j) * 8 + bx * 4, (by * 4 + j) * 8 + bx * 4 + 4, (byte) v);
+                }
+        }
+
+        // ---- transform
+
+        private final int[][][] co = {new int[16][16], new int[4][16], new int[4][16]}; // levels per block, in raster order
+        private final int[][] dc = {new int[16], new int[4], new int[4]};
+        private final int[] t = new int[16];
+
+        private static int kind(int i) { int odd = (i & 1) + (i >> 2 & 1); return odd == 0 ? 0 : odd == 2 ? 1 : 2; }
+
+        /** Transforms and rounds the difference between the picture and its prediction; true if anything is left. */
+        private boolean quantize(int x, int y, int p, boolean intra) {
+            int n = p == 0 ? 4 : 2, s = stride[p], o = origin[p] + (y * s + x) * n * 4, shift = 15 + QP / 6, round = (1 << shift) / (intra ? 3 : 6);
+            boolean split = p > 0 || intra, any = false;
+            int[] mf = MF[QP % 6];
+            for (int b = 0; b < n * n; b++) {
+                int bo = o + (b / n * s + b % n) * 4, po = (b / n * n * 4 + b % n) * 4;
+                for (int i = 0; i < 4; i++) {
+                    int q = bo + i * s, k = po + i * n * 4;
+                    int d0 = (cur[p][q] & 255) - (pred[p][k] & 255), d1 = (cur[p][q + 1] & 255) - (pred[p][k + 1] & 255),
+                            d2 = (cur[p][q + 2] & 255) - (pred[p][k + 2] & 255), d3 = (cur[p][q + 3] & 255) - (pred[p][k + 3] & 255);
+                    forward(i * 4, 1, d0, d1, d2, d3);
+                }
+                for (int i = 0; i < 4; i++) forward(i, 4, t[i], t[i + 4], t[i + 8], t[i + 12]);
+                int[] c = co[p][b];
+                if (split) dc[p][b] = t[0];
+                for (int i = split ? 1 : 0; i < 16; i++) {
+                    int v = Math.abs(t[i]) * mf[kind(i)] + round >> shift;
+                    c[i] = t[i] < 0 ? -v : v;
+                    any |= v != 0;
+                }
+                if (split) c[0] = 0;
+            }
+            if (split) {
+                hadamard(dc[p]);
+                for (int i = 0; i < n * n; i++) {
+                    int a = Math.abs(dc[p][i]);
+                    if (p == 0) a = a + 1 >> 1;
+                    int v = (int) ((long) a * mf[0] + 2L * round >> shift + 1);
+                    dc[p][i] = dc[p][i] < 0 ? -v : v;
+                    any |= v != 0;
+                }
+            }
+            return any;
+        }
+
+        private void forward(int o, int s, int a, int b, int c, int d) {
+            int s03 = a + d, s12 = b + c, d03 = a - d, d12 = b - c;
+            t[o] = s03 + s12;
+            t[o + s] = 2 * d03 + d12;
+            t[o + 2 * s] = s03 - s12;
+            t[o + 3 * s] = d03 - 2 * d12;
+        }
+
+        private static void hadamard(int[] d) {
+            if (d.length == 4) {
+                int a = d[0] + d[1], b = d[0] - d[1], c = d[2] + d[3], e = d[2] - d[3];
+                d[0] = a + c;
+                d[1] = b + e;
+                d[2] = a - c;
+                d[3] = b - e;
+                return;
+            }
+            for (int pass = 0; pass < 2; pass++)
+                for (int i = 0; i < 4; i++) {
+                    int o = pass == 0 ? 4 * i : i, s = pass == 0 ? 1 : 4;
+                    int a = d[o] + d[o + 3 * s], b = d[o + s] + d[o + 2 * s], c = d[o] - d[o + 3 * s], e = d[o + s] - d[o + 2 * s];
+                    d[o] = a + b;
+                    d[o + s] = c + e;
+                    d[o + 2 * s] = a - b;
+                    d[o + 3 * s] = c - e;
+                }
+        }
+
+        /** Rebuilds the pixels exactly as a decoder will. */
+        private void rebuild(int x, int y, int p, boolean intra, boolean coded, boolean codedAc) {
+            int n = p == 0 ? 4 : 2, s = stride[p], o = origin[p] + (y * s + x) * n * 4;
+            boolean split = p > 0 || intra;
+            int[] sc = SCALE[QP % 6], d = split ? dc[p].clone() : null;
+            if (split && coded) hadamard(d);
+            for (int b = 0; b < n * n; b++) {
+                int bo = o + (b / n * s + b % n) * 4, po = (b / n * n * 4 + b % n) * 4;
+                boolean any = false;
+                Arrays.fill(t, 0);
+                if (coded) {
+                    if (codedAc) for (int i = 0; i < 16; i++) { t[i] = co[p][b][i] * sc[kind(i)] << QP / 6; any |= t[i] != 0; }
+                    if (split) {
+                        t[0] = p == 0 ? d[b] * sc[0] * 16 + (1 << 5 - QP / 6) >> 6 - QP / 6 : (d[b] * sc[0] * 16 << QP / 6) >> 5;
+                        any |= t[0] != 0;
+                    }
+                }
+                if (any) {
+                    for (int i = 0; i < 4; i++) inverse(4 * i, 1);
+                    for (int i = 0; i < 4; i++) inverse(i, 4);
+                }
+                for (int i = 0; i < 16; i++) {
+                    int v = pred[p][po + (i >> 2) * n * 4 + (i & 3)] & 255;
+                    rec[p][bo + (i >> 2) * s + (i & 3)] = any ? clip(v + (t[i] + 32 >> 6)) : (byte) v;
+                }
+            }
+        }
+
+        private void inverse(int o, int s) {
+            int a = t[o] + t[o + 2 * s], b = t[o] - t[o + 2 * s], c = (t[o + s] >> 1) - t[o + 3 * s], d = t[o + s] + (t[o + 3 * s] >> 1);
+            t[o] = a + d;
+            t[o + s] = b + c;
+            t[o + 2 * s] = b - c;
+            t[o + 3 * s] = a - d;
+        }
+
+        // ---- one 16x16 block
+
+        private void block(int x, int y, boolean key) {
+            int i = y * mw + x, mode = 2;
+            boolean intra = key, luma, chroma;
+            if (!key) {
+                predictVector(x, y);
+                if (inRange(x, y, sx, sy)) { // cheapest first: is copying good enough?
+                    moveLuma(x, y, sx, sy, pred[0]);
+                    if (sad(x, y, pred[0], 1024) < 1024) {
+                        moveChroma(x, y, sx, sy);
+                        if (!quantize(x, y, 0, false) && !(quantize(x, y, 1, false) | quantize(x, y, 2, false))) { skip(x, y); return; }
+                    }
+                }
+                search(x, y);
+                int cost = bestCost;
+                if (cost > 1500) {
+                    mode = intra(x, y);
+                    intra = bestCost + 300 < cost;
+                }
+            } else mode = intra(x, y);
+            if (intra) {
+                System.arraycopy(best[0], 0, pred[0], 0, 256);
+                intraChroma(x, y);
+                bestX = bestY = 0;
+            } else {
+                moveLuma(x, y, bestX, bestY, pred[0]);
+                moveChroma(x, y, bestX, bestY);
+            }
+            luma = quantize(x, y, 0, intra);
+            chroma = quantize(x, y, 1, intra) | quantize(x, y, 2, intra);
+            if (!intra && !luma && !chroma && bestX == sx && bestY == sy) { skip(x, y); return; }
+
+            int cbp = 0;
+            for (int b = 0; b < 16; b++) if (some(co[0][b])) cbp |= intra ? 15 : 1 << (b >> 3) * 2 + (b >> 1 & 1);
+            boolean ac = false;
+            for (int b = 0; b < 8; b++) ac |= some(co[1 + (b >> 2)][b & 3]);
+            cbp |= ac ? 32 : chroma ? 16 : 0;
+            if (!key) { out.ue(skipRun); skipRun = 0; }
+            if (intra) {
+                out.ue((key ? 0 : 5) + 1 + mode + 4 * (cbp >> 4) + ((cbp & 15) != 0 ? 12 : 0));
+                out.ue(0);
+                out.se(0);
+            } else {
+                out.ue(0);
+                out.se(bestX - px);
+                out.se(bestY - py);
+                out.ue(CBP[cbp]);
+                if (cbp != 0) out.se(0);
+            }
+            mx[i] = bestX;
+            my[i] = bestY;
+            inter[i] = !intra;
+            clearCounts(x, y);
+            if (intra) residual(dc[0], 0, 16, near(0, x * 4, y * 4));
+            for (int k = 0; k < 16; k++) {
+                int bx = (k & 1) + (k >> 2 & 1) * 2, by = (k >> 1 & 1) + (k >> 3) * 2;
+                if ((cbp >> (k >> 2) & 1) != 0)
+                    nz[0][(y * 4 + by) * mw * 4 + x * 4 + bx] = residual(co[0][by * 4 + bx], intra ? 1 : 0, 16, near(0, x * 4 + bx, y * 4 + by));
+            }
+            if (cbp >> 4 != 0) for (int p = 1; p < 3; p++) residual(dc[p], 0, 4, -1);
+            if (cbp >> 4 == 2)
+                for (int p = 1; p < 3; p++)
+                    for (int b = 0; b < 4; b++) {
+                        int bx = x * 2 + (b & 1), by = y * 2 + (b >> 1);
+                        nz[p][by * mw * 2 + bx] = residual(co[p][b], 1, 16, near(p, bx, by));
+                    }
+            rebuild(x, y, 0, intra, true, true);
+            for (int p = 1; p < 3; p++) rebuild(x, y, p, intra, chroma, ac);
+        }
+
+        private void skip(int x, int y) {
+            int i = y * mw + x;
+            skipRun++;
+            mx[i] = sx;
+            my[i] = sy;
+            inter[i] = true;
+            clearCounts(x, y);
+            moveLuma(x, y, sx, sy, pred[0]);
+            moveChroma(x, y, sx, sy);
+            for (int p = 0; p < 3; p++) rebuild(x, y, p, false, false, false);
+        }
+
+        private static boolean some(int[] c) { for (int v : c) if (v != 0) return true; return false; }
+
+        private void clearCounts(int x, int y) {
+            for (int p = 0; p < 3; p++) {
+                int n = p == 0 ? 4 : 2;
+                for (int r = 0; r < n; r++) Arrays.fill(nz[p], (y * n + r) * mw * n + x * n, (y * n + r) * mw * n + x * n + n, 0);
+            }
+        }
+
+        private int near(int p, int bx, int by) {
+            int s = mw * (p == 0 ? 4 : 2), a = bx > 0 ? nz[p][by * s + bx - 1] : -1, b = by > 0 ? nz[p][(by - 1) * s + bx] : -1;
+            return a >= 0 && b >= 0 ? a + b + 1 >> 1 : Math.max(0, Math.max(a, b));
+        }
+
+        private final int[] level = new int[16], run = new int[16];
+
+        /** Writes one block of levels (CAVLC) and returns how many were not zero. near is -1 for chroma averages. */
+        private int residual(int[] c, int from, int to, int near) {
+            int total = 0, ones = 0, zeros = 0, gap = 0;
+            boolean dc4 = near < 0;
+            for (int i = to - 1; i >= from; i--) { // last to first
+                int v = c[dc4 ? i : ZIGZAG[i]];
+                if (v == 0) { if (total > 0) { gap++; zeros++; } continue; }
+                if (total > 0) run[total - 1] = gap;
+                gap = 0;
+                level[total++] = v;
+            }
+            if (total > 0) run[total - 1] = gap;
+            while (ones < 3 && ones < total && Math.abs(level[ones]) == 1) ones++;
+            int k = 4 * total + ones, table = dc4 ? 3 : near < 2 ? 0 : near < 4 ? 1 : 2;
+            if (near >= 8) out.u(6, total == 0 ? 3 : 4 * (total - 1) + ones);
+            else out.u(TOKEN_LEN[table][k], TOKEN[table][k]);
+            if (total == 0) return 0;
+            for (int i = 0; i < ones; i++) out.u(1, level[i] < 0 ? 1 : 0);
+            for (int i = ones, sl = total > 10 && ones < 3 ? 1 : 0; i < total; i++) {
+                int a = Math.abs(level[i]), code = level[i] > 0 ? 2 * a - 2 : 2 * a - 1;
+                if (i == ones && ones < 3) code -= 2;
+                if (sl == 0 && code >= 14 && code < 30) { out.u(15, 1); out.u(4, code - 14); }
+                else if (code < (sl == 0 ? 14 : 15 << sl)) { out.u((code >> sl) + 1, 1); out.u(sl, code); }
+                else { out.u(16, 1); out.u(12, code - (sl == 0 ? 30 : 15 << sl)); }
+                if (sl == 0) sl = 1;
+                if (a > 3 << sl - 1 && sl < 6) sl++;
+            }
+            if (total < to - from) {
+                if (dc4) out.u(ZEROS_DC_LEN[total - 1][zeros], ZEROS_DC[total - 1][zeros]);
+                else out.u(ZEROS_LEN[total - 1][zeros], ZEROS[total - 1][zeros]);
+            }
+            for (int i = 0; i < total - 1 && zeros > 0; i++) {
+                int t = Math.min(zeros, 7) - 1;
+                out.u(RUN_LEN[t][run[i]], RUN[t][run[i]]);
+                zeros -= run[i];
+            }
+            return total;
+        }
+    }
+
+    // ------------------------------------------------------------------ simulated cars
+
+    /**
+     * Turns each car picture into a clip of that car driving towards the camera, with text drawn on it as a
+     * number plate. The clips are ordinary MP4 files, so the server replays them like recordings.
+     */
+    static class Simulator {
+        static final String DEFAULT_TEXT = "ABC1234";
+
+        Path pictures, out;                 // out is null for a temporary folder, deleted at the end
+        int width = 1920, height = 1080, fps = 25;
+        boolean move = true, grow = true;   // drive from top to bottom; get bigger on the way
+        double seconds = 6;                 // time each car is in view
+        double startSize = 16, endSize = 65; // car picture width, in % of the video width
+        String textFrom = "default", text = "", style = "white";
+        int plateUp = -1;                   // pixels of the original picture below the plate; -1 = 6% of its height
+        double plateWidth = 28;             // in % of the picture width
+
+        void check() {
+            if (width < 320 || height < 240 || width > 3840 || height > 2160 || width % 2 + height % 2 > 0)
+                throw new IllegalArgumentException("-resolution must be even numbers from 320x240 to 3840x2160");
+            if (fps < 1 || fps > 60) throw new IllegalArgumentException("-fps must be from 1 to 60");
+            if (!(seconds >= 0.5 && seconds <= 600)) throw new IllegalArgumentException("-seconds must be from 0.5 to 600");
+            if (!(startSize >= 2 && startSize <= endSize && endSize <= 100))
+                throw new IllegalArgumentException("sizes must be from 2 to 100, with -start-size no bigger than -end-size");
+            if (!(plateWidth >= 5 && plateWidth <= 100)) throw new IllegalArgumentException("-plate-width must be from 5 to 100");
+            if (!List.of("default", "input", "filename", "none").contains(textFrom))
+                throw new IllegalArgumentException("-text-from must be default, input, filename or none");
+            if (textFrom.equals("input") && text.isBlank()) throw new IllegalArgumentException("type the plate text to use (-text \"...\")");
+            if (!List.of("white", "black", "yellow").contains(style)) throw new IllegalArgumentException("-plate-style must be white, black or yellow");
+        }
+
+        String textFor(Path p) {
+            switch (textFrom) {
+                case "input": return text.strip();
+                case "filename": return p.getFileName().toString().replaceFirst("\\.[^.]*$", "").strip();
+                case "none": return "";
+                default: return DEFAULT_TEXT;
+            }
+        }
+
+        /** Makes the clips and returns their folder. */
+        private Path render(Stop stop) throws IOException, InterruptedException {
+            check();
+            if (!Files.exists(pictures)) throw new Fatal("cannot find " + pictures);
+            List<Path> files = List.of(pictures);
+            if (Files.isDirectory(pictures))
+                try (Stream<Path> s = Files.list(pictures)) {
+                    files = s.filter(p -> p.toString().toLowerCase(Locale.ROOT).matches(".*\\.(jpe?g|png|bmp|gif)")).filter(Files::isRegularFile)
+                            .sorted(Comparator.comparing(p -> p.getFileName().toString())).collect(Collectors.toList());
+                }
+            if (files.isEmpty()) throw new Fatal("no .jpg, .png, .bmp or .gif pictures in " + pictures);
+            Path dir;
+            if (out == null) dir = temp = Files.createTempDirectory("rtsp-replayer-");
+            else {
+                dir = Files.createDirectories(out);
+                try (Stream<Path> s = Files.list(dir)) {
+                    if (s.findAny().isPresent()) throw new Fatal("the -out folder must be new or empty: " + dir);
+                }
+            }
+            log("Making %d simulated car clip%s, %dx%d at %d frames a second...", files.size(), files.size() == 1 ? "" : "s", width, height, fps);
+            ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 1)));
+            try {
+                Set<String> used = new HashSet<>();
+                List<Future<Boolean>> jobs = new ArrayList<>();
+                int[] done = {0};
+                int count = files.size();
+                for (Path p : files) {
+                    String base = slug(p), name = base;
+                    for (int i = 2; !used.add(name.toLowerCase(Locale.ROOT)); i++) name = base + "_" + i;
+                    Path target = dir.resolve(name + ".mp4");
+                    jobs.add(pool.submit(() -> {
+                        if (stop.stopped()) return false;
+                        String plate = textFor(p);
+                        try { clip(p, plate, target, stop); }
+                        catch (Fatal e) { log("Skipping %s: %s", p.getFileName(), e.getMessage()); return false; }
+                        synchronized (done) {
+                            if (!stop.stopped()) log("  %d of %d ready: %s, %s", ++done[0], count, p.getFileName(), plate.isEmpty() ? "no plate text" : "plate \"" + plate + "\"");
+                        }
+                        return true;
+                    }));
+                }
+                boolean any = false;
+                for (Future<Boolean> j : jobs)
+                    try { any |= j.get(); }
+                    catch (ExecutionException e) {
+                        if (e.getCause() instanceof OutOfMemoryError) throw new Fatal("not enough memory; try a smaller -resolution");
+                        throw new Fatal("cannot make the clips: " + e.getCause());
+                    }
+                if (!any && !stop.stopped()) throw new Fatal("none of the pictures could be used");
+            } finally { pool.shutdownNow(); }
+            return dir;
+        }
+
+        private Path temp;
+
+        void serve(boolean lan, int port, String alias, Stop stop) throws IOException, InterruptedException {
+            try {
+                Path dir = render(stop);
+                if (!stop.stopped()) new Server(dir, lan, port, alias, stop).serve();
+            } finally {
+                if (temp != null)
+                    for (int i = 0; i < 20 && !delete(temp); i++) Thread.sleep(100); // viewers may still be closing the files
+            }
+        }
+
+        private static boolean delete(Path dir) {
+            try (Stream<Path> s = Files.list(dir)) {
+                for (Path p : s.collect(Collectors.toList())) Files.deleteIfExists(p);
+                Files.deleteIfExists(dir);
+                return true;
+            } catch (IOException e) { return false; }
+        }
+
+        private void clip(Path p, String plate, Path target, Stop stop) throws IOException {
+            java.awt.image.BufferedImage car = picture(p);
+            double tall = car.getHeight() / (double) car.getWidth();
+            double w1 = Math.min(width * endSize / 100, 0.95 * height / tall), w0 = grow ? w1 * startSize / endSize : w1;
+            List<java.awt.image.BufferedImage> sizes = sizes(car, plate, (int) Math.ceil(w1));
+            var frame = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            int[] pixels = ((java.awt.image.DataBufferInt) frame.getRaster().getDataBuffer()).getData();
+            int[] road = road();
+            Encoder enc = new Encoder(width, height, fps);
+            Params params = new Params(Codec.H264);
+            params.put(enc.sps);
+            params.put(enc.pps);
+            int gap = Math.max(1, (int) Math.round(0.5 * fps)), n = Math.max(2, (int) Math.round(seconds * fps)); // empty road between cars
+            Mp4Writer mp4 = new Mp4Writer(target, params);
+            try {
+                for (int i = 0; i < n + 2 * gap && !stop.stopped(); i++) {
+                    System.arraycopy(road, 0, pixels, 0, pixels.length);
+                    if (i >= gap && i < gap + n) {
+                        // At a steady speed, apparent size is 1/distance, so the car seems to speed up as it gets closer.
+                        double t = (i - gap) / (n - 1.0), r = w1 / w0, u = t / (r - (r - 1) * t);
+                        double w = w0 + (w1 - w0) * u, h = w * tall;
+                        double top = move ? -w0 * tall + (height + w0 * tall) * u : (height - h) / 2;
+                        draw(frame, sizes, w, (width - w) / 2, top);
+                    }
+                    boolean key = i % (2 * fps) == 0;
+                    byte[] nal = enc.encode(pixels, key);
+                    mp4.write(join(u32(nal.length), nal), (long) i * CLOCK / fps, key);
+                }
+            } finally { mp4.close(); }
+        }
+
+        /** A plain grey road that is lighter towards the bottom, with a line on each side. */
+        private int[] road() {
+            var im = new java.awt.image.BufferedImage(width, height, java.awt.image.BufferedImage.TYPE_INT_RGB);
+            var g = im.createGraphics();
+            g.setPaint(new java.awt.GradientPaint(0, 0, new java.awt.Color(74, 76, 78), 0, height, new java.awt.Color(104, 105, 106)));
+            g.fillRect(0, 0, width, height);
+            g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setColor(new java.awt.Color(170, 170, 165));
+            for (int side = -1; side <= 1; side += 2) {
+                double c = width / 2.0, a = c + side * width * 0.16, b = c + side * width * 0.46, l = width * 0.004;
+                var line = new java.awt.geom.Path2D.Double();
+                line.moveTo(a - l / 2, 0);
+                line.lineTo(a + l / 2, 0);
+                line.lineTo(b + l, height);
+                line.lineTo(b - l, height);
+                g.fill(line);
+            }
+            g.dispose();
+            return ((java.awt.image.DataBufferInt) im.getRaster().getDataBuffer()).getData();
+        }
+
+        private static java.awt.Graphics2D smooth(java.awt.image.BufferedImage im) {
+            var g = im.createGraphics();
+            g.setRenderingHint(java.awt.RenderingHints.KEY_INTERPOLATION, java.awt.RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            g.setRenderingHint(java.awt.RenderingHints.KEY_RENDERING, java.awt.RenderingHints.VALUE_RENDER_QUALITY);
+            g.setRenderingHint(java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setRenderingHint(java.awt.RenderingHints.KEY_FRACTIONALMETRICS, java.awt.RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+            return g;
+        }
+
+        private static java.awt.image.BufferedImage scale(java.awt.image.BufferedImage im, int w, int h) {
+            var out = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_ARGB_PRE);
+            var g = smooth(out);
+            g.drawImage(im, 0, 0, w, h, null);
+            g.dispose();
+            return out;
+        }
+
+        /** The car with its plate at the largest size needed, then at half that size, and so on, for clean shrinking. */
+        private List<java.awt.image.BufferedImage> sizes(java.awt.image.BufferedImage car, String plate, int w) {
+            int ow = car.getWidth(), oh = car.getHeight();
+            while (car.getWidth() >= 2 * w && car.getHeight() > 1) car = scale(car, car.getWidth() / 2, Math.max(1, car.getHeight() / 2));
+            car = scale(car, w, Math.max(1, (int) Math.round(w * (double) oh / ow)));
+            if (!plate.isEmpty()) plate(car, plate, w / (double) ow, oh);
+            List<java.awt.image.BufferedImage> out = new ArrayList<>(List.of(car));
+            while (car.getWidth() > 16 && car.getHeight() > 16) out.add(car = scale(car, car.getWidth() / 2, car.getHeight() / 2));
+            return out;
+        }
+
+        private void draw(java.awt.image.BufferedImage frame, List<java.awt.image.BufferedImage> sizes, double w, double x, double y) {
+            int i = 0;
+            while (i + 1 < sizes.size() && sizes.get(i + 1).getWidth() >= w) i++;
+            var im = sizes.get(i);
+            var at = java.awt.geom.AffineTransform.getTranslateInstance(x, y);
+            double k = w / im.getWidth();
+            at.scale(k, k);
+            var g = smooth(frame);
+            g.drawImage(im, at, null);
+            g.dispose();
+        }
+
+        /** Draws the text as a number plate at the bottom middle. k is the size of im compared with the original picture. */
+        private void plate(java.awt.image.BufferedImage im, String s, double k, int originalHeight) {
+            int w = im.getWidth(), h = im.getHeight();
+            double pw = w * plateWidth / 100, ph = pw * 110 / 520;
+            var g = smooth(im);
+            var font = new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.BOLD, 100);
+            var frc = new java.awt.font.FontRenderContext(null, true, true);
+            double cap = font.createGlyphVector(frc, "H").getVisualBounds().getHeight();
+            var text = new java.awt.font.TextLayout(s, font, frc);
+            var box = text.getBounds();
+            double size = ph * 0.68 / cap, tw = box.getWidth() * size;
+            pw = Math.min(Math.max(pw, tw + ph * 0.5), w * 0.96); // long text makes the plate wider, then narrows the letters
+            double squeeze = Math.min(1, (pw - ph * 0.4) / tw);
+            double up = plateUp >= 0 ? plateUp * k : originalHeight * 0.06 * k;
+            double x = (w - pw) / 2, y = Math.max(0, h - up - ph);
+            boolean dark = style.equals("black");
+            var ink = dark ? new java.awt.Color(245, 245, 245) : new java.awt.Color(15, 15, 15);
+            g.setColor(dark ? new java.awt.Color(18, 18, 18) : style.equals("yellow") ? new java.awt.Color(250, 200, 20) : new java.awt.Color(245, 245, 245));
+            g.fill(new java.awt.geom.RoundRectangle2D.Double(x, y, pw, ph, ph * 0.16, ph * 0.16));
+            g.setColor(ink);
+            g.setStroke(new java.awt.BasicStroke((float) (ph * 0.03)));
+            double in = ph * 0.05;
+            g.draw(new java.awt.geom.RoundRectangle2D.Double(x + in, y + in, pw - 2 * in, ph - 2 * in, ph * 0.12, ph * 0.12));
+            g.translate(x + pw / 2 - (box.getX() + box.getWidth() / 2) * size * squeeze, y + ph / 2 + cap * size / 2);
+            g.scale(size * squeeze, size);
+            text.draw(g, 0, 0);
+            g.dispose();
+        }
+
+        /** Reads a picture and turns it upright: phones often store photos sideways with a rotation note. */
+        private static java.awt.image.BufferedImage picture(Path p) throws IOException {
+            byte[] data;
+            java.awt.image.BufferedImage im;
+            try {
+                data = Files.readAllBytes(p);
+                im = javax.imageio.ImageIO.read(new ByteArrayInputStream(data));
+            } catch (IOException | RuntimeException e) { throw new Fatal("cannot read this picture (" + e.getMessage() + ")"); }
+            if (im == null) throw new Fatal("not a picture this program can read");
+            int o = orientation(data), w = im.getWidth(), h = im.getHeight();
+            if (o < 2 || o > 8) return im;
+            var at = new java.awt.geom.AffineTransform[]{null, null,
+                    new java.awt.geom.AffineTransform(-1, 0, 0, 1, w, 0), new java.awt.geom.AffineTransform(-1, 0, 0, -1, w, h),
+                    new java.awt.geom.AffineTransform(1, 0, 0, -1, 0, h), new java.awt.geom.AffineTransform(0, 1, 1, 0, 0, 0),
+                    new java.awt.geom.AffineTransform(0, 1, -1, 0, h, 0), new java.awt.geom.AffineTransform(0, -1, -1, 0, h, w),
+                    new java.awt.geom.AffineTransform(0, -1, 1, 0, 0, w)}[o];
+            var out = new java.awt.image.BufferedImage(o > 4 ? h : w, o > 4 ? w : h, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+            var g = out.createGraphics();
+            g.drawImage(im, at, null);
+            g.dispose();
+            return out;
+        }
+
+        private static int orientation(byte[] d) {
+            try {
+                ByteBuffer b = ByteBuffer.wrap(d);
+                if (b.getShort(0) != (short) 0xffd8) return 1;
+                for (int i = 2; (b.get(i) & 255) == 0xff && (b.get(i + 1) & 255) != 0xda; i += 2 + (b.getShort(i + 2) & 0xffff)) {
+                    if ((b.get(i + 1) & 255) != 0xe1 || b.getInt(i + 4) != 0x45786966) continue; // "Exif"
+                    int tiff = i + 10;
+                    b.order(b.get(tiff) == 'I' ? java.nio.ByteOrder.LITTLE_ENDIAN : java.nio.ByteOrder.BIG_ENDIAN);
+                    int dir = tiff + b.getInt(tiff + 4);
+                    for (int k = b.getShort(dir) & 0xffff, e = dir + 2; k > 0; k--, e += 12)
+                        if (b.getShort(e) == 0x112) return b.getShort(e + 8);
+                    return 1;
+                }
+            } catch (IndexOutOfBoundsException ignored) { /* no usable note */ }
+            return 1;
+        }
+    }
+
     // ------------------------------------------------------------------ window (opened by double-clicking the .jar)
 
     static class Window {
@@ -1450,6 +2351,41 @@ public class RtspReplayer {
                 fc.setFileSelectionMode(javax.swing.JFileChooser.FILES_AND_DIRECTORIES);
                 if (fc.showOpenDialog(frame) == javax.swing.JFileChooser.APPROVE_OPTION) folder.setText(fc.getSelectedFile().getPath());
             });
+            var pictures = new javax.swing.JTextField(Path.of("cars").toAbsolutePath().toString(), 40);
+            var pick = new javax.swing.JButton("Browse...");
+            pick.addActionListener(e -> {
+                var fc = new javax.swing.JFileChooser(pictures.getText());
+                fc.setFileSelectionMode(javax.swing.JFileChooser.FILES_AND_DIRECTORIES);
+                if (fc.showOpenDialog(frame) == javax.swing.JFileChooser.APPROVE_OPTION) pictures.setText(fc.getSelectedFile().getPath());
+            });
+            var move = new javax.swing.JCheckBox("Move from top to bottom", true);
+            var grow = new javax.swing.JCheckBox("Grow from small to big", true);
+            var motion = new javax.swing.JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT, 0, 0));
+            motion.add(move);
+            motion.add(grow);
+            var from = new javax.swing.JComboBox<>(new String[]{"Default (" + Simulator.DEFAULT_TEXT + ")", "The text below, on every picture", "Each picture's file name", "No plate"});
+            var text = new javax.swing.JTextField(40);
+            text.setEnabled(false);
+            from.addActionListener(e -> text.setEnabled(from.getSelectedIndex() == 1));
+            var up = new javax.swing.JTextField(5);
+            var secs = new javax.swing.JTextField("6", 5);
+            var sim = new javax.swing.JButton("Simulate");
+            sim.addActionListener(e -> {
+                Simulator m = new Simulator();
+                m.pictures = Path.of(pictures.getText().strip());
+                m.move = move.isSelected();
+                m.grow = grow.isSelected();
+                m.textFrom = List.of("default", "input", "filename", "none").get(from.getSelectedIndex());
+                m.text = text.getText();
+                boolean open = lan.isSelected();
+                String at = address.getText(), offset = up.getText().strip();
+                toggle(sim, "Simulate", s -> {
+                    m.seconds = amount(secs, "seconds");
+                    if (!offset.isEmpty() && !offset.matches("[0-9]{1,6}")) throw new Fatal("the plate offset must be a whole number of pixels, or blank");
+                    if (!offset.isEmpty()) m.plateUp = Integer.parseInt(offset);
+                    m.serve(open, 8554, at, s);
+                });
+            });
             var top = new javax.swing.JPanel(new java.awt.GridBagLayout());
             var g = new java.awt.GridBagConstraints();
             g.insets = new java.awt.Insets(4, 4, 4, 4);
@@ -1458,6 +2394,9 @@ public class RtspReplayer {
                     {"New file at this many MB (blank = no limit)", maxFile, null, null},
                     {"Delete oldest beyond this many GB (blank = keep all)", keep, null, null},
                     {"Folder or file to replay", folder, browse, play},
+                    {"Folder of car pictures to simulate", pictures, pick, sim}, {"Car motion", motion, null, null},
+                    {"Seconds per car", secs, null, null}, {"Plate text", from, null, null}, {"", text, null, null},
+                    {"Plate offset from picture bottom, in pixels (blank = auto)", up, null, null},
                     {"Address path to serve on", address, null, null}, {"", lan, null, null}};
             for (g.gridy = 0; g.gridy < rows.length; g.gridy++)
                 for (g.gridx = 0; g.gridx < 4; g.gridx++) {
@@ -1509,7 +2448,22 @@ public class RtspReplayer {
             "  java -jar rtsp-replayer.jar serve [options] PATH   replay a file or folder on a loop",
             "      -port 8554      RTSP port",
             "      -path /a/b      address path to serve on, e.g. /axis-media/media.amp (default: /all)",
-            "      -lan            let other computers connect (default: this PC only)");
+            "      -lan            let other computers connect (default: this PC only)",
+            "  java -jar rtsp-replayer.jar simulate [options] PICTURES",
+            "                      stream a folder of car pictures as cars driving towards the camera",
+            "      -move on|off    drive from the top to the bottom of the view (default: on)",
+            "      -grow on|off    get bigger on the way (default: on)",
+            "      -start-size 16  width of the picture at the start, in % of the view",
+            "      -end-size 65    width at the end, and throughout with -grow off",
+            "      -seconds 6      time each car takes",
+            "      -text-from W    plate text: default (" + Simulator.DEFAULT_TEXT + "), input, filename or none",
+            "      -text \"SGX 12\"  use this text on every picture (same as -text-from input)",
+            "      -plate-up 40    pixels from the bottom of the picture up to the plate (default: 6% of its height)",
+            "      -plate-width 28 plate width, in % of the picture width",
+            "      -plate-style S  white, black or yellow (default: white)",
+            "      -resolution 1920x1080   -fps 25",
+            "      -out DIR        keep the clips as MP4 files in this new folder",
+            "      -port, -path and -lan work as for serve");
 
     /** Reads a size such as 500MB or 20GB. */
     static long size(String s) {
@@ -1526,17 +2480,62 @@ public class RtspReplayer {
         return (long) (v * (s.endsWith("h") ? 3600 : s.endsWith("m") ? 60 : 1) * CLOCK);
     }
 
+    static boolean onOff(Map<String, String> opt, String k) {
+        String v = opt.get(k).toLowerCase(Locale.ROOT);
+        if (!v.equals("on") && !v.equals("off")) throw new IllegalArgumentException("-" + k + " must be on or off");
+        return v.equals("on");
+    }
+    static double amount(Map<String, String> opt, String k) {
+        if (!opt.get(k).matches("[0-9]{1,6}([.][0-9]+)?")) throw new IllegalArgumentException("-" + k + " must be a number");
+        return Double.parseDouble(opt.get(k));
+    }
+    static int whole(Map<String, String> opt, String k) {
+        if (!opt.get(k).matches("[0-9]{1,6}")) throw new IllegalArgumentException("-" + k + " must be a whole number");
+        return Integer.parseInt(opt.get(k));
+    }
+
     static void command(String[] args, Stop stop) throws IOException, InterruptedException {
         Map<String, String> opt = new HashMap<>(Map.of("out", "recordings", "segment", "10m", "for", "0", "port", "8554", "path", "all", "max-file", "0", "keep", "0"));
+        boolean simulate = args[0].equals("simulate");
+        if (simulate)
+            opt = new HashMap<>(Map.ofEntries(Map.entry("port", "8554"), Map.entry("path", "all"), Map.entry("out", ""), Map.entry("move", "on"),
+                    Map.entry("grow", "on"), Map.entry("start-size", "16"), Map.entry("end-size", "65"), Map.entry("seconds", "6"),
+                    Map.entry("text-from", ""), Map.entry("text", ""), Map.entry("plate-up", ""), Map.entry("plate-width", "28"),
+                    Map.entry("plate-style", "white"), Map.entry("resolution", "1920x1080"), Map.entry("fps", "25")));
+        Set<String> given = new HashSet<>();
         List<String> pos = new ArrayList<>();
         for (int i = 1; i < args.length; i++) {
             String k = args[i].replaceFirst("^--?", "");
             if (args[i].equals(k)) pos.add(k);
             else if (k.equals("lan")) opt.put(k, "");
-            else if (opt.containsKey(k) && i + 1 < args.length) opt.put(k, args[++i]);
+            else if (opt.containsKey(k) && i + 1 < args.length) { opt.put(k, args[++i]); given.add(k); }
             else throw new IllegalArgumentException();
         }
         if (pos.size() != 1) throw new IllegalArgumentException();
+        if (simulate) {
+            Simulator m = new Simulator();
+            m.pictures = Path.of(pos.get(0));
+            if (!opt.get("out").isEmpty()) m.out = Path.of(opt.get("out"));
+            m.move = onOff(opt, "move");
+            m.grow = onOff(opt, "grow");
+            m.startSize = amount(opt, "start-size");
+            m.endSize = amount(opt, "end-size");
+            m.seconds = amount(opt, "seconds");
+            m.plateWidth = amount(opt, "plate-width");
+            if (!opt.get("plate-up").isEmpty()) m.plateUp = whole(opt, "plate-up");
+            m.fps = whole(opt, "fps");
+            m.style = opt.get("plate-style").toLowerCase(Locale.ROOT);
+            m.text = opt.get("text");
+            m.textFrom = !opt.get("text-from").isEmpty() ? opt.get("text-from").toLowerCase(Locale.ROOT) : given.contains("text") ? "input" : "default";
+            if (given.contains("text") && !m.textFrom.equals("input")) throw new IllegalArgumentException("-text only works with -text-from input");
+            String[] r = opt.get("resolution").toLowerCase(Locale.ROOT).split("x");
+            if (r.length != 2 || !r[0].matches("\\d{1,5}") || !r[1].matches("\\d{1,5}")) throw new IllegalArgumentException("-resolution must look like 1920x1080");
+            m.width = Integer.parseInt(r[0]);
+            m.height = Integer.parseInt(r[1]);
+            m.check();
+            m.serve(opt.containsKey("lan"), whole(opt, "port"), opt.get("path"), stop);
+            return;
+        }
         if (args[0].equals("record"))
             new Recorder(pos.get(0), Path.of(opt.get("out")), ticks(opt.get("segment")), ticks(opt.get("for")),
                     size(opt.get("max-file")), size(opt.get("keep")), stop).record();
@@ -1564,7 +2563,11 @@ public class RtspReplayer {
         int exit = 0;
         String error = null;
         try { command(args.length == 0 ? new String[]{""} : args, stop); }
-        catch (IllegalArgumentException e) { error = USAGE; exit = 2; }
+        catch (IllegalArgumentException e) {
+            boolean plain = args.length > 0 && args[0].equals("simulate") && e.getMessage() != null;
+            error = plain ? "Error: " + e.getMessage() : USAGE;
+            exit = 2;
+        }
         catch (IOException e) { error = "Error: " + e.getMessage(); exit = 1; }
         for (int i = 0; i < 50 && !LOGS.isEmpty(); i++) Thread.sleep(10);
         Thread.sleep(30);

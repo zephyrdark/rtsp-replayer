@@ -1,0 +1,35 @@
+@startuml 02-components
+skinparam componentStyle uml2
+actor Tester
+package "rtsp-replayer.jar" {
+  [Window / command line] as UI
+  [Recorder] as REC
+  [Simulator] as SIM
+  [Encoder (H.264)] as ENC
+  [Mp4Writer] as MP4
+  [Server and Session] as SRV
+  [Clip (MP4 reader)] as CLIP
+}
+cloud "IP camera" as CAM
+folder "Recordings (MP4)" as FILES
+folder "Car pictures" as PICS
+folder "Simulated clips (MP4)" as TEMP
+node "ALPR software" as ALPR
+
+Tester --> UI
+UI --> REC
+UI --> SRV
+UI --> SIM
+REC --> CAM : RTSP over TCP
+REC --> MP4
+SIM --> PICS : reads
+SIM --> ENC : frames
+SIM --> MP4 : encoded frames
+SIM --> SRV : starts
+MP4 --> FILES : record
+MP4 --> TEMP : simulate
+SRV --> CLIP
+CLIP --> FILES
+CLIP --> TEMP
+ALPR --> SRV : RTSP over TCP or UDP
+@enduml

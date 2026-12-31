@@ -1,0 +1,17 @@
+@startuml 11-state-recorder
+[*] --> Connecting
+Connecting --> WaitingForKeyframe : stream started
+WaitingForKeyframe --> Recording : keyframe
+Recording --> Recording : new file at time or size limit
+Connecting --> Retrying : connection problem
+WaitingForKeyframe --> Retrying : connection problem
+Recording --> Retrying : connection problem\n(file is finished first)
+Retrying --> Connecting : after 1 s, doubling to 30 s
+Connecting --> Failed : wrong login, wrong address\nor unsupported video
+Recording --> Finished : Stop or -for time reached
+Connecting --> Failed : Stop, nothing recorded
+WaitingForKeyframe --> Failed : Stop, nothing recorded
+Retrying --> Finished : Stop, something recorded
+Finished --> [*]
+Failed --> [*]
+@enduml

@@ -1,0 +1,22 @@
+@startuml 01-use-cases
+left to right direction
+actor "Tester" as T
+actor "IP camera" as C
+actor "ALPR software" as A
+rectangle "RTSP replayer" {
+  usecase "Record a camera" as R
+  usecase "Limit recording size\n(split, delete oldest)" as L
+  usecase "Replay recordings\non a loop" as P
+  usecase "Simulate cars\nfrom pictures" as S
+  usecase "Imitate a camera's\naddress path" as I
+}
+T --> R
+T --> P
+T --> S
+R --> C : reads video
+L ..> R : <<extend>>
+I ..> P : <<extend>>
+I ..> S : <<extend>>
+P --> A : streams video
+S --> A : streams video
+@enduml

@@ -1,0 +1,24 @@
+@startuml 10-activity-record-frame
+start
+:Complete frame received;
+if (Camera's video settings changed?) then (yes)
+  :Finish the current file;
+endif
+if (File open, keyframe, and time\nor size limit reached?) then (yes)
+  :Finish the current file;
+endif
+if (No file open?) then (yes)
+  if (Keyframe?) then (no)
+    :Drop the frame;
+    stop
+  endif
+  :Start rec_DATE_TIME.mp4;
+endif
+:Write the frame;
+if (Keyframe and -keep is set?) then (yes)
+  while (Total over the limit and\nan older rec_ file remains?) is (yes)
+    :Delete the oldest;
+  endwhile (no)
+endif
+stop
+@enduml

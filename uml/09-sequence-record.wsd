@@ -1,0 +1,30 @@
+@startuml 09-sequence-record
+actor Tester
+participant Recorder as REC
+participant Camera as CAM
+participant "IP camera" as IP
+participant Depacketizer as DP
+participant Mp4Writer as MP4
+
+Tester -> REC : record(address)
+REC -> CAM : connect()
+CAM -> IP : TCP connect
+CAM -> IP : DESCRIBE
+opt login needed
+  IP --> CAM : 401 with challenge
+  CAM -> IP : DESCRIBE with login
+end
+IP --> CAM : stream description
+CAM -> IP : SETUP (over TCP)
+IP --> CAM : 200 OK
+CAM -> IP : PLAY
+IP --> CAM : 200 OK
+loop until stopped
+  IP -> REC : RTP packet
+  REC -> DP : push(packet)
+  DP --> REC : complete video units
+  REC -> MP4 : write(frame)
+end
+Tester -> REC : Stop
+REC -> MP4 : close()
+@enduml

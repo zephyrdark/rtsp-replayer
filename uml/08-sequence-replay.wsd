@@ -1,0 +1,35 @@
+@startuml 08-sequence-replay
+participant "ALPR software" as A
+participant Server as SRV
+participant Session as SES
+participant "Clip" as CLIP
+database "MP4 files" as F
+
+A -> SRV : TCP connect (default port 8554)
+SRV -> SES : new thread
+A -> SES : OPTIONS
+SES --> A : 200 OK
+A -> SES : DESCRIBE rtsp://host:8554/all
+SES -> SRV : clips("all")
+SRV -> CLIP : open each file
+CLIP -> F : read index
+SRV --> SES : playable clips, in name order
+alt nothing matches the address
+  SES --> A : 404 Not Found
+else
+  SES --> A : 200 OK, stream description
+  A -> SES : SETUP (TCP or UDP)
+  SES --> A : 200 OK, session id
+  A -> SES : PLAY
+  SES --> A : 200 OK
+  loop until the client leaves
+    loop each clip, each frame
+      SES -> F : read frame
+      SES -> SES : wait until the frame is due
+      SES -> A : RTP packets
+    end
+  end
+  A -> SES : TEARDOWN
+  SES --> A : 200 OK
+end
+@enduml

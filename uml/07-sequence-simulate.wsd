@@ -1,0 +1,36 @@
+@startuml 07-sequence-simulate
+actor Tester
+participant "Window or\ncommand line" as UI
+participant Simulator as SIM
+participant Encoder as ENC
+participant Mp4Writer as MP4
+participant Server as SRV
+participant Session as SES
+participant "ALPR software" as A
+
+Tester -> UI : simulate, pictures, options
+UI -> SIM : serve()
+activate SIM
+loop each picture
+  SIM -> SIM : read, draw plate
+  SIM -> MP4 : create file
+  loop each frame
+    SIM -> SIM : draw road and car
+    SIM -> ENC : encode(pixels, key)
+    ENC --> SIM : H.264 frame
+    SIM -> MP4 : write(frame)
+  end
+  SIM -> MP4 : close()
+end
+SIM -> SRV : serve(folder)
+activate SRV
+SRV --> Tester : log the stream addresses
+A -> SRV : connect
+SRV -> SES : new session
+SES -> A : video, on a loop (see 6)
+Tester -> UI : Stop
+UI -> SRV : close sockets
+deactivate SRV
+SIM -> SIM : delete the temporary clips
+deactivate SIM
+@enduml
